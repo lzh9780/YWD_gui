@@ -16,14 +16,16 @@ definition) and provides:
   reads with automatic unit scaling.
 - **Live waveform plotting** with per-motor curves, zoom, and history review.
 - **Connect-time node-ID scan** that discovers which nodes are alive on the bus
-  and maps them onto the four motor pages.
+  and maps them onto the three motor pages.
 - **Firmware upgrade (OTA)** in a separate window.
 
-The application controls up to **4 motors** (nodes `0x01…0x04` by default).
+The application controls up to **3 logical motors** (nodes `0x01…0x03` by
+default). Discovered CAN node IDs may be anywhere in the protocol range 1–127.
 
-**Git repository address**: 
-- https://github.com/lzh9780/YWD_gui
-- https://gitee.com/ningbo-top-group-co-ltd_1/YWD_gui.git
+**Git repository address**:
+
+- <https://github.com/lzh9780/YWD_gui>
+- <https://gitee.com/ningbo-top-group-co-ltd_1/YWD_gui.git>
 
 ---
 
@@ -40,7 +42,7 @@ CAN-FD adapter** using the official **ZCAN / VCI driver library** (`usbcanfd`).
 Recommended hardware:
 
 | Item | Requirement |
-|------|-------------|
+| ------ | ------------- |
 | CAN-FD adapter | ZLG **USBCANFD-200U** (or any ZCAN-series CAN-FD device) |
 | Driver library | `libusbcanfd.so` (ZLG ZCAN SDK) + header `zcan.h` |
 | Bus wiring | CAN_H / CAN_L terminated with 120 Ω at both ends, GND shared |
@@ -49,7 +51,7 @@ Recommended hardware:
 Fixed device parameters used by the software:
 
 | Parameter | Value |
-|-----------|-------|
+| ----------- | ------- |
 | Device type | `DEV_TYPE = 33` (ZCAN) |
 | Device index / channel | `0 / 0` |
 | Clock | 60 MHz |
@@ -149,21 +151,21 @@ rate in Hz (updated every 1 s).
 
 ### 4.1 Node-ID scan
 
-Node IDs are assignable and may differ from the default `0x01…0x04`. On every
+Node IDs are assignable and may differ from the default `0x01…0x03`. On every
 connection the GUI **auto-scans** the bus:
 
 - It probes register `NODE_ID` (RID `0x00`) on every candidate CAN node ID
   `0x01…0x7F`. A device only answers when the CAN ID matches its own node ID,
   so a response proves that node exists.
 - Each probe waits **50 ms (0.05 s)** for a reply before moving on.
-- The scan **ends early once 4 nodes** have responded (the maximum supported);
+- The scan **ends early once 3 nodes** have responded (the maximum supported);
   otherwise it runs through the full candidate range.
-- Discovered nodes are mapped onto the four motor pages in discovery order, and
+- Discovered nodes are mapped onto the three motor pages in discovery order, and
   each register table's **Node ID** row is filled in automatically. The log
-  prints `[Scan] Node found: 0x05 (1/4)` and a final
+  prints `[Scan] Node found: 0x05 (1/3)` and a final
   `[Scan] Motor mapping: Motor 1->0x05  Motor 2->0x07 …` line.
 
-> The UI tabs keep the fixed names **Motor 1 … Motor 4**; only the underlying
+> The UI tabs keep the fixed names **Motor 1 … Motor 3**; only the underlying
 > CAN node ID each page talks to changes. Every command, feedback route and
 > register access uses the mapped node ID.
 
@@ -172,7 +174,7 @@ connection the GUI **auto-scans** the bus:
 ## 5. Control Modes
 
 All control values are entered as **decimal text boxes** (`QLineEdit`).
-Each motor page (`Motor 1`…`Motor 4`) has its own column of inputs; tick a
+Each motor page (`Motor 1`…`Motor 3`) has its own column of inputs; tick a
 motor's checkbox to include it in the transmission. **Mode ownership is
 exclusive**: a motor can be ticked in only one mode tab at a time — ticking it
 elsewhere automatically stops the sending in the previous mode.
@@ -314,14 +316,14 @@ Tick the motor(s) to command, then press one of the buttons. A frame is sent
 per ticked motor.
 
 | Button | Cmd code | Purpose |
-|--------|----------|---------|
-| Enable      | 0x01 | Enable the motor controller (required before sending motion) |
-| Disable     | 0x02 | Disable / release the motor |
-| Set Zero    | 0x03 | Set current position as zero reference |
+| -------- | ---------- | --------- |
+| Enable | 0x01 | Enable the motor controller (required before sending motion) |
+| Disable | 0x02 | Disable / release the motor |
+| Set Zero | 0x03 | Set current position as zero reference |
 | Clear Fault | 0x04 | Clear the latched fault state |
-| Save        | 0x05 | Persist current parameters to non-volatile memory |
-| Reset       | 0x06 | Soft reset the controller |
-| Load Default| 0x07 | Restore factory default parameters |
+| Save | 0x05 | Persist current parameters to non-volatile memory |
+| Reset | 0x06 | Soft reset the controller |
+| Load Default | 0x07 | Restore factory default parameters |
 
 A typical power-up → motion → release sequence:
 
@@ -335,6 +337,67 @@ A typical power-up → motion → release sequence:
 
 > After changing parameters via the Register Access panel, use **Save** to
 > make them permanent.
+
+---
+
+### 6.1 Encoder electrical-zero calibration
+
+Open **Encoder Calibration** and select a discovered node. This is separate
+from **Set Zero (`0x03`)**, which changes the position reference. Electrical-zero
+calibration (`0x23`) applies d-axis current and can move the rotor.
+
+1. Stop the mechanism, then press **Start Encoder Calibration**. The GUI stops
+   all periodic motion senders and immediately sends Disable to every discovered
+   node, so other enabled axes are not left waiting for stopped control streams.
+   It then waits for feedback received after those commands: every axis must be
+   stationary (`|velocity| < 0.1 rad/s`), with the target disabled and fault-free.
+   Other axes may be disabled or faulted; a stationary sibling's latched fault
+   (including watchdog fault `0x06`) does not reject the selected target.
+2. The GUI closes any old angle stream (`0x26`), opens a fresh stream (`0x25`),
+   waits for a baseline, then sends `0x23` once. No automatic retry is made.
+3. Watch FOC and encoder angles in the upper plot and their wrapped difference
+   in a separate lower plot with its own automatic vertical scale. Both plots
+   share the same time range; drag the divider to resize them. They appear in
+   the main plotting area while the calibration tab is selected. The charts
+   retains 1,000 received samples (about five seconds at 200 Hz) and redraws at
+   20 Hz. Every received frame updates the session state. Reported 50% progress
+   is a fixed firmware running indicator, not a measured percentage.
+4. Running → complete (`1→2`) confirms completion. Legacy running → idle
+   (`1→0`) is shown as stopped with success unconfirmed. A stale complete state
+   before observing this attempt running does not confirm success.
+5. After confirmed completion, **Save Parameters** sends `0x05` if desired.
+   Persistence of encoder zero depends on the firmware's `ENCODER_AJUST_MODE`.
+   Re-enable and restart motion manually.
+
+Motion, system commands, register writes, and OTA are interlocked during a
+session. Register reads remain available. Normal feedback indicating calibration
+started elsewhere also activates the interlock. Calibrate multiple nodes one at
+a time using individual selections; broadcast calibration is not exposed.
+
+**Stop Monitoring** sends `0x26`; it does not abort alignment. Stream loss,
+start uncertainty, post-start faults, or disconnect retain the session interlock.
+If a target fault is detected before `0x23` is sent, calibration is reported as **Not
+started**, with the node, state, fault code and velocity. The session ends so
+normal **System > Clear Fault** recovery remains available; resolve the reported
+fault before retrying. Target faults after the start command retain the interlock.
+Sibling faults remain visible in Feedback and are never cleared automatically.
+After checking the motor, **Release Interlock** requires fresh
+stationary feedback for all discovered nodes and disabled feedback for the target.
+If the target is faulted, **Clear Fault After Check**
+first requires fresh stationary, non-calibrating feedback before sending `0x04`;
+then wait for disabled feedback and release the interlock.
+This releases the host interlock without asserting calibration success. Stop
+monitoring before disconnecting if possible. Preflight waits up to five seconds;
+baseline/start detection waits three seconds; running telemetry has a one-second
+silence watchdog and a 60-second overall watchdog. These are host watchdogs,
+not firmware duration guarantees.
+
+Angle telemetry uses standard CAN-FD `0x780 | node`, 12 bytes:
+`25 | focAngle(float32 LE) | encAngle(float32 LE) | state | progress | error`.
+States 0/1/2 are idle/zero running/zero complete; 3/4/5 belong to nonlinear
+calibration, whose error is in B11. Nonlinear calibration commands are not
+implemented in this GUI. Other vendor responses share this ID range and are
+separated by B0; OTA continues to use its existing extended channels.
 
 ---
 
@@ -352,11 +415,11 @@ NODE_IDs) and feeds each record into the same table / plot pipeline.
 ### 7.1 Feedback table
 
 | Column | Content |
-|--------|---------|
+| -------- | --------- |
 | Motor | NODE_ID as `0x01`…`0x7F` |
 | State | Running state, see below |
 | Fault | Fault code (hex), see below |
-| Mode  | Current control mode number |
+| Mode | Current control mode number |
 | Position | Measured position (rad) |
 | Velocity | Measured velocity (rad/s) |
 | Torque | Measured output-shaft torque (N·m) |
@@ -372,7 +435,7 @@ State names (V0.2 §7.2): `0:Disabled`, `1:Enabled`, `2:Fault`,
 ### 7.2 Fault codes (V0.2 §7.3)
 
 | Code | Meaning |
-|------|---------|
+| ------ | --------- |
 | 0x00 | No fault |
 | 0x01 | Overvoltage |
 | 0x02 | Undervoltage |
@@ -415,7 +478,7 @@ the cause.
 Responses also carry an **RSTAT** status byte:
 
 | RSTAT | Meaning |
-|-------|---------|
+| ------- | --------- |
 | 0 | OK |
 | 1 | Unknown RID |
 | 2 | Read-only |
@@ -426,7 +489,7 @@ Responses also carry an **RSTAT** status byte:
 
 ![register\_read\_all](./images/register_read_all.png)
 
-For each motor page (`Motor 1`…`Motor 4`) there is a page with the **full
+For each motor page (`Motor 1`…`Motor 3`) there is a page with the **full
 register catalogue** columns `Addr | Name | Value | RSTAT`. The page shows the
 **actual node ID** it is bound to (filled by the node-ID scan). Press
 **Read All** to read every register of that motor:
@@ -443,7 +506,7 @@ register catalogue** columns `Addr | Name | Value | RSTAT`. The page shows the
 ### 8.3 Register catalogue (addr — name — type)
 
 | Addr | Name | Type | Addr | Name | Type |
-|------|------|------|------|------|------|
+| ------ | ------ | ------ | ------ | ------ | ------ |
 | 0x00 | NODE_ID | uint32 | 0x01 | CMD_TIMEOUT | uint32 |
 | 0x02 | FB_AGG | uint32 | | | |
 | 0x10 | CTRL_MODE | uint32 | 0x11 | PMAX | float32 |
@@ -530,7 +593,7 @@ Per diagram:
 - **Signal selector** (top-left of the diagram): `Position (rad)`,
   `Velocity (rad/s)`, `Torque (N·m)`, `Voltage (V)`, `MOS Temp (°C)`,
   `Motor Temp (°C)`.
-- **Motor checkboxes** `Motor 01 / 02 / 03 / 04`: toggle which motors' curves
+- **Motor checkboxes** `Motor 01 / 02 / 03`: toggle which motors' curves
   are drawn. Checking a motor creates its curve immediately; unchecked motors
   are skipped. Motors that appear in the feedback stream are auto-added and
   auto-checked so you never miss data.
@@ -553,7 +616,7 @@ aggregate frames, all of them are plotted.
 1. Start a control mode (§5.5) so feedback flows continuously.
 2. If the plot panel is empty, press **`+`** to add a diagram.
 3. Pick the signal you care about (e.g. `Position (rad)`) in the diagram's
-   signal selector and tick the motors to show (`Motor 01 … 04`).
+   signal selector and tick the motors to show (`Motor 01 … 03`).
 4. Motors present in the feedback stream are auto-added and auto-checked, so
    for a multi-motor run all curves appear without manual setup.
 5. Drag a rectangle to zoom into a transient; press **Res. Zoom** to restore.
@@ -609,12 +672,16 @@ checked (uncheck it to hide raw dumps and keep only status messages):
 - **Reading a log line:** `TX` = sent by the GUI, `RX` = received from the
   bus. `ID=0x0180` = 0x180 + node 0 → single-frame Pos-Vel command for
   Motor 1. A `TX agg` prefix (instead of `TX`) marks an aggregate control
-  frame (`0x001/0x002/0x003`); `TX scan` marks a node-ID probe; `TX ota` /
-  `RX ota` mark OTA frames.
-- **Feedback frames are intentionally not logged** (both single-node and
-  aggregate feedback) to avoid flooding the log during continuous control —
-  they are already visible in the **Feedback** tab and the plot. The status
-  bar's `RX:` counter and `Feedback: x.x Hz` still confirm reception.
+  frame (`0x001/0x002/0x003`); `TX scan` marks a node-ID probe; `TX ota`
+  marks OTA transmissions and `TX calibration` marks calibration commands.
+- With **Show Raw Data** enabled, every received frame is logged once before
+  decoding or routing, including single-node/aggregate feedback, calibration
+  angle telemetry, extended OTA replies, register responses, and unknown or
+  malformed frames. All receive dumps use `RX`; OTA status messages are additional
+  decoded summaries. Successful transmissions are logged by their send paths;
+  blocked or failed sends are not reported as successful TX frames.
+- Uncheck **Show Raw Data** to suppress raw dumps during high-rate streaming;
+  feedback, plots, status messages, and RX statistics continue to update.
 - The log keeps the most recent 2000 lines.
 
 ---
@@ -622,7 +689,7 @@ checked (uncheck it to hide raw dumps and keep only status messages):
 ## 12. Protocol Reference (summary)
 
 | Frame | CAN ID | Direction | Purpose |
-|-------|--------|-----------|---------|
+| ------- | -------- | ----------- | --------- |
 | MIT control (single) | `0x100 + node` | H→D | MIT torque-control setpoint |
 | Pos-Vel control (single) | `0x180 + node` | H→D | Position + velocity-limit setpoint |
 | Const-Vel control (single) | `0x200 + node` | H→D | Constant-velocity setpoint (6-byte data) |
@@ -637,7 +704,7 @@ checked (uncheck it to hide raw dumps and keep only status messages):
 | OTA downlink (ext) | `0x04000000 + node` | H→D | OTA boot commands |
 | OTA uplink (ext) | `0x08000000 + node` | D→H | OTA heartbeat / status |
 | OTA trigger | `0x500 \| node` | H→D | APP→Boot jump trigger |
-| OTA response | `0x780 \| node` | D→H | OTA response (reserved) |
+| Vendor debug/config response | `0x780 \| node` | D→H | B0 subtype; `0x25` is electrical-angle telemetry |
 
 **Key scaling factors** (identical in single and aggregate encodings):
 
@@ -655,7 +722,7 @@ checked (uncheck it to hide raw dumps and keep only status messages):
 ## 13. Troubleshooting
 
 | Symptom | Likely cause / fix |
-|---------|--------------------|
+| --------- | -------------------- |
 | `VCI_OpenDevice failed` | Adapter not plugged in, not a ZCAN device, or USB permissions — run as root / add udev rule |
 | `VCI_InitCAN failed` | Bus not terminated, or the fixed 1 Mbps / 5 Mbps bit-rate does not match the bus |
 | Connect succeeds but no feedback | Wrong NODE_ID wiring; check the node-ID scan log and that the motors are powered; Try 80 MHz clock (current 60 MHz) |

@@ -23,13 +23,12 @@
 #include "ywd_protocol.h"
 #include "ota_window.h"
 #include "YwdPlotPanel.hpp"
+#include "calibration_panel.h"
+#include "motor_limits.h"
 
 // A motor can be commanded by exactly one control mode at a time.
 // System-tab commands (Enable/Disable/...) are exempt from this rule.
 enum MotorControlMode { MODE_NONE = 0, MODE_MIT = 1, MODE_PV = 2, MODE_CV = 3 };
-
-// Maximum number of controllable motors (nodes 0x01..0x04) per protocol §11.
-static constexpr int kMaxMotors = 4;
 
 class MainWindow : public QMainWindow
 {
@@ -37,7 +36,7 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
-    ~MainWindow() override = default;
+    ~MainWindow() override { if (m_calibration) m_calibration->stopMonitoring(); }
 
 private slots:
     // Device
@@ -84,6 +83,8 @@ private slots:
     void onOpenOtaWindow();
 
 private:
+    bool sendChecked(const CanFdFrame &frame);
+    CalibrationPanel *m_calibration = nullptr;
     void setupUi();
     void buildMitTab();
     void buildPosVelTab();
@@ -139,7 +140,7 @@ private:
     // --- Command tabs ---
     QTabWidget  *m_cmdTabs;
 
-    // MIT tab — 4 motors: {0x01, 0x02, 0x03, 0x04}
+    // MIT tab — one column per logical motor
     QCheckBox *m_mitEn[kMaxMotors];
     QLineEdit *m_mitPos[kMaxMotors], *m_mitVel[kMaxMotors], *m_mitKp[kMaxMotors], *m_mitKd[kMaxMotors], *m_mitTff[kMaxMotors];
     QPushButton    *m_btnMitToggle;
@@ -149,7 +150,7 @@ private:
     QTimer         *m_mitTimer;
     bool            m_mitRunning = false;
 
-    // Pos-Vel tab — 4 motors
+    // Pos-Vel tab — one column per logical motor
     QCheckBox *m_pvEn[kMaxMotors];
     QLineEdit *m_pvPos[kMaxMotors], *m_pvVelLim[kMaxMotors], *m_pvAcc[kMaxMotors], *m_pvDec[kMaxMotors];
     QPushButton    *m_btnPvToggle;
@@ -159,7 +160,7 @@ private:
     QTimer         *m_pvTimer;
     bool            m_pvRunning = false;
 
-    // Const Vel tab — 4 motors
+    // Const Vel tab — one column per logical motor
     QCheckBox *m_cvEn[kMaxMotors];
     QLineEdit *m_cvVel[kMaxMotors], *m_cvAcc[kMaxMotors], *m_cvDec[kMaxMotors];
     QPushButton    *m_btnCvToggle;
@@ -170,11 +171,11 @@ private:
     bool            m_cvRunning = false;
 
     // --- One control mode per motor ---
-    // Ownership of each motor (0x01..0x04): MODE_NONE / MODE_MIT / MODE_PV / MODE_CV.
+    // Ownership of each logical motor: MODE_NONE / MODE_MIT / MODE_PV / MODE_CV.
     // System-tab commands are exempt from this rule.
-    int m_motorMode[kMaxMotors] = {MODE_NONE, MODE_NONE, MODE_NONE, MODE_NONE};
+    int m_motorMode[kMaxMotors] = {};
 
-    // System tab — 4 motor checkboxes
+    // System tab — one checkbox per logical motor
     QCheckBox   *m_sysEn[kMaxMotors];
     QPushButton *m_btnSysEnable, *m_btnSysDisable, *m_btnSysSetZero;
     QPushButton *m_btnSysClearFault, *m_btnSysSave, *m_btnSysReset;
@@ -192,7 +193,7 @@ private:
     QPushButton *m_btnRegWrite;
     QLabel      *m_lblRegResult;
 
-    // Motor pages in register tab widget (4 motors)
+    // Motor pages in register tab widget
     QTabWidget   *m_regMotorTabs;
     QTableWidget *m_regTables[kMaxMotors];       // one table per motor page
     QPushButton  *m_btnReadAllMotor[kMaxMotors]; // "Read All" per motor page
@@ -217,10 +218,10 @@ private:
     // --- Node-ID scan (connect-time discovery) ---
     // Probes REG_NODE_ID (0x00) on every candidate CAN node ID 1..127. A device
     // replies only when its own node ID matches the CAN ID, so each valid
-    // response proves that node exists. Scan ends when 4 nodes are found or all
+    // response proves that node exists. Scan ends when kMaxMotors nodes are found or all
     // candidates have been probed; each probe waits kScanProbeTimeoutMs.
     static constexpr int kScanProbeTimeoutMs = 50;   // 0.05 s per probe
-    static constexpr int kScanTargetCount    = 4;    // stop early after 4 hits
+    static constexpr int kScanTargetCount    = kMaxMotors;
     static constexpr int kScanMaxNode        = 0x7F; // candidate IDs 1..127
     bool          m_scanning = false;
     int           m_scanNode = 0x01;       // current probe CAN node ID
@@ -229,12 +230,12 @@ private:
     QVector<uint8_t> m_scanFound;          // discovered node IDs (in order)
 
     // Motor-page → CAN node-ID mapping. The UI tabs keep the fixed names
-    // "Motor 1".."Motor 4", but each page talks to whatever node ID the scan
+    // "Motor 1".."Motor 3", but each page talks to whatever node ID the scan
     // discovered (node IDs are reassignable). Index 0..kMaxMotors-1.
     // A page with no discovered node keeps m_nodeIds == 0 (unknown) and
     // m_nodeValid == false; all of its related controls are disabled.
-    uint8_t  m_nodeIds[kMaxMotors] = {0, 0, 0, 0};
-    bool     m_nodeValid[kMaxMotors] = {false, false, false, false};
+    uint8_t  m_nodeIds[kMaxMotors] = {};
+    bool     m_nodeValid[kMaxMotors] = {};
     // Reverse lookup: CAN node ID → motor-page index, or -1 if unmapped.
     int      motorIndexForNode(uint8_t node) const;
     // Node ID to use for a motor-page index; 0 if the page has no known node.

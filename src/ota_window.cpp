@@ -227,6 +227,10 @@ void OtaWindow::onBrowse()
 
 void OtaWindow::onStartStop()
 {
+    if (!m_ota.isRunning() && canStart && !canStart()) {
+        log("Calibration interlock prevents OTA.");
+        return;
+    }
     // Second click = finish/cancel the upgrade
     if (m_ota.isRunning()) {
         m_ota.stop();

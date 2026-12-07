@@ -1,4 +1,6 @@
 #include "YwdDiagramWidget.hpp"
+#include "YwdChartStyle.hpp"
+#include "motor_limits.h"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -91,7 +93,7 @@ void YwdDiagramWidget::buildUi()
 
     topRow->addStretch();
 
-    for (uint8_t mId = 1; mId <= 4; mId ++)
+    for (uint8_t mId = 1; mId <= kMaxMotors; mId ++)
     {
         m_motors_[mId].motorId = mId;
         m_motors_[mId].checkBox = new QCheckBox(
@@ -117,23 +119,7 @@ void YwdDiagramWidget::buildUi()
 
     // Chart — styled to match the application-wide dark theme
     m_chart_ = new QChart;
-    m_chart_->setAnimationOptions(QChart::NoAnimation);
-    m_chart_->legend()->setVisible(true);
-    m_chart_->legend()->setAlignment(Qt::AlignTop);
-    m_chart_->legend()->setBackgroundVisible(false);
-    m_chart_->legend()->setLabelColor(QColor("#dddddd"));
-    m_chart_->setBackgroundBrush(QBrush(QColor("#232323")));
-    m_chart_->setPlotAreaBackgroundBrush(QBrush(QColor("#1b1b1b")));
-    m_chart_->setPlotAreaBackgroundVisible(true);
-    m_chart_->setMargins(QMargins(0, 0, 0, 0));
-    m_chart_->setContentsMargins(-8, -8, -8, -8);
-
-    auto styleAxis = [](QValueAxis *ax) {
-        ax->setLabelsColor(QColor("#cccccc"));
-        ax->setTitleBrush(QBrush(QColor("#cccccc")));
-        ax->setGridLineColor(QColor("#3a3a3a"));
-        ax->setLinePenColor(QColor("#666666"));
-    };
+    YwdChartStyle::applyChart(m_chart_);
 
     m_axisX_ = new QValueAxis;
     m_axisX_->setTitleText(QStringLiteral("Time (s)"));
@@ -142,7 +128,7 @@ void YwdDiagramWidget::buildUi()
     m_axisX_->setTickType(QValueAxis::TicksDynamic);
     m_axisX_->setMinorTickCount(0);
     m_axisX_->setTickInterval(1.0);
-    styleAxis(m_axisX_);
+    YwdChartStyle::applyAxis(m_axisX_);
     m_chart_->addAxis(m_axisX_, Qt::AlignBottom);
 
     m_axisY_ = new QValueAxis;
@@ -150,7 +136,7 @@ void YwdDiagramWidget::buildUi()
         signalTypeName(YST_Position) + " (" + signalTypeUnit(YST_Position) + ")");
     m_axisY_->setLabelFormat("%.3f");
     m_axisY_->setRange(-1, 1);
-    styleAxis(m_axisY_);
+    YwdChartStyle::applyAxis(m_axisY_);
     m_chart_->addAxis(m_axisY_, Qt::AlignLeft);
 
     m_chartView_ = new QChartView(m_chart_, this);

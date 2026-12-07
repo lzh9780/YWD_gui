@@ -12,6 +12,8 @@
 #include <QRegularExpressionValidator>
 #include <QHeaderView>
 #include <QScrollBar>
+#include <QScrollArea>
+#include <QStackedWidget>
 #include <QStringList>
 #include <cstring>
 #include <cmath>
@@ -213,6 +215,17 @@ void MainWindow::setupUi()
     buildPosVelTab();
     buildConstVelTab();
     buildSystemTab();
+    m_calibration = new CalibrationPanel;
+    m_calibration->stopMotion = [this] { stopAllTimers(); };
+    m_calibration->otaBusy = [this] { return m_otaWindow && m_otaWindow->isRunning(); };
+    m_calibration->sendCommand = [this](uint8_t node, uint8_t cmd) {
+        auto frame = m_proto.encodeSystemCmd(node, cmd);
+        bool ok = m_device->sendFrame(frame);
+        if (ok) logRawTx(frame, "TX calibration");
+        return ok;
+    };
+    connect(m_calibration, &CalibrationPanel::message, this, &MainWindow::logMessage);
+    m_cmdTabs->addTab(m_calibration, "Encoder Calibration");
     setupModeCheckboxExclusion();
 
     leftV->addWidget(m_cmdTabs);
@@ -316,17 +329,29 @@ void MainWindow::setupUi()
     }
 
     leftV->addStretch();
-    hSplit->addWidget(leftPanel);
+    auto *leftScroll = new QScrollArea;
+    leftScroll->setWidgetResizable(true);
+    leftScroll->setFrameShape(QFrame::NoFrame);
+    leftScroll->setWidget(leftPanel);
+    hSplit->addWidget(leftScroll);
 
     // ============ RIGHT PANEL: Diagrams ============
     m_plotPanel_ = new YwdPlotPanel();
     m_plotPanel_->setUpdateTimer(m_diagramTimer_);
     connect(m_diagramTimer_, &QTimer::timeout, m_plotPanel_, &YwdPlotPanel::onTimerTick);
-    hSplit->addWidget(m_plotPanel_);
+    auto *plotStack = new QStackedWidget;
+    plotStack->addWidget(m_plotPanel_);
+    plotStack->addWidget(m_calibration->plotsWidget());
+    connect(m_cmdTabs, &QTabWidget::currentChanged, this, [this, plotStack](int) {
+        plotStack->setCurrentWidget(m_cmdTabs->currentWidget() == m_calibration
+                                   ? m_calibration->plotsWidget()
+                                   : static_cast<QWidget *>(m_plotPanel_));
+    });
+    hSplit->addWidget(plotStack);
 
     hSplit->setStretchFactor(0, 0);
     hSplit->setStretchFactor(1, 1);
-    hSplit->setSizes({380, 900});
+    hSplit->setSizes({460, 820});
 
     mainLayout->addWidget(hSplit, 1);
 
@@ -687,14 +712,18 @@ void MainWindow::buildSystemTab()
 // ============================================================================
 void MainWindow::onOpenOtaWindow()
 {
+    if (m_calibration->locked()) {
+        logMessage("Calibration interlock prevents OTA."); return;
+    }
     if (!m_otaWindow) {
         m_otaWindow = new OtaWindow(this);
+        m_otaWindow->canStart = [this] { return !m_calibration->locked(); };
 
         // OTA frames are transmitted through the shared CAN device.
         connect(m_otaWindow, &OtaWindow::sendFrameRequested,
                 this, [this](const CanFdFrame &f) {
-                    m_device->sendFrame(f);
-                    logRawTx(f, "TX ota");
+                    if (sendChecked(f))
+                        logRawTx(f, "TX ota");
                 });
         // OTA log lines are forwarded to the main window's communication log.
         connect(m_otaWindow, &OtaWindow::logMessage,
@@ -758,7 +787,7 @@ void MainWindow::logRawTx(const CanFdFrame &frame, const QString &dir)
         return;
 
     QString hex;
-    for (int i = 0; i < frame.len; ++i)
+    for (int i = 0; i < std::min<int>(frame.len, sizeof(frame.data)); ++i)
         hex += QString(" %1").arg(frame.data[i], 2, 16, QChar('0')).toUpper();
     logMessage(QString("%1  ID=0x%2  DLC=%3 [%4]")
                    .arg(dir)
@@ -775,6 +804,8 @@ void MainWindow::onDeviceToggle()
     if (m_connected) {
         stopNodeScan();
         stopAllTimers();
+        m_calibration->stopMonitoring();
+        m_calibration->setConnected(false);
         m_device->stopReceive();
         m_device->close();
         m_connected = false;
@@ -792,13 +823,14 @@ void MainWindow::onDeviceToggle()
         }
         m_device->startReceive();
         m_connected = true;
+        m_calibration->setConnected(true);
         m_btnConnect->setText("Disconnect");
         m_lblDevStatus->setText("Connected");
         m_lblDevStatus->setStyleSheet("color: #4caf50; font-weight: bold;");
         if (m_otaWindow) m_otaWindow->setConnected(true);
         logMessage("Device opened successfully.");
 
-        // Discover active nodes (node IDs may be reassigned, not fixed 1..4).
+        // Discover active nodes (node IDs may be reassigned, not fixed 1..3).
         startNodeScan();
     }
 }
@@ -817,10 +849,11 @@ void MainWindow::stopAllTimers()
 // Node-ID scan — discover active nodes by reading REG_NODE_ID (0x00) on every
 // candidate CAN node ID. A device only answers when the CAN ID matches its own
 // node ID, so a response proves the node exists. 0.05 s timeout per probe;
-// the scan ends early once kScanTargetCount (4) nodes have responded.
+// the scan ends early once kScanTargetCount (3) nodes have responded.
 // ============================================================================
 void MainWindow::startNodeScan()
 {
+    m_calibration->setNodes({});
     if (m_scanning) stopNodeScan();
 
     m_scanning = true;
@@ -852,7 +885,7 @@ void MainWindow::stopNodeScan()
 
 // Push the scan result into the motor-page → node-ID map, then reflect it in
 // each register table's "Node ID" (RID 0x00) row. Pages keep their names
-// ("Motor 1".."Motor 4"); only the underlying CAN node ID changes.
+// ("Motor 1".."Motor 3"); only the underlying CAN node ID changes.
 void MainWindow::applyNodeMap()
 {
     // Assign discovered nodes to pages in order. Pages without a discovered
@@ -918,12 +951,15 @@ void MainWindow::applyNodeMap()
                        .arg(avail.join(", "), missing.join(", ")));
     }
 
-    logMessage(QString("[Scan] Motor mapping: Motor 1->%1  Motor 2->%2  "
-                       "Motor 3->%3  Motor 4->%4")
-                   .arg(m_nodeValid[0] ? QString("0x%1").arg(m_nodeIds[0], 2, 16, QChar('0')).toUpper() : "unknown")
-                   .arg(m_nodeValid[1] ? QString("0x%1").arg(m_nodeIds[1], 2, 16, QChar('0')).toUpper() : "unknown")
-                   .arg(m_nodeValid[2] ? QString("0x%1").arg(m_nodeIds[2], 2, 16, QChar('0')).toUpper() : "unknown")
-                   .arg(m_nodeValid[3] ? QString("0x%1").arg(m_nodeIds[3], 2, 16, QChar('0')).toUpper() : "unknown"));
+    QStringList mapping;
+    for (int i = 0; i < kMaxMotors; ++i) {
+        const QString node = m_nodeValid[i]
+            ? QString("0x%1").arg(m_nodeIds[i], 2, 16, QChar('0')).toUpper()
+            : "unknown";
+        mapping << QString("Motor %1->%2").arg(i + 1).arg(node);
+    }
+    logMessage("[Scan] Motor mapping: " + mapping.join("  "));
+    m_calibration->setNodes(m_scanFound);
 }
 
 void MainWindow::onNodeScanTick()
@@ -952,8 +988,8 @@ void MainWindow::onNodeScanTick()
     // Send a single-register read of REG_NODE_ID to the candidate CAN node.
     CanFdFrame f = m_proto.encodeRegRead(static_cast<uint8_t>(m_scanNode),
                                          REG_NODE_ID);
-    m_device->sendFrame(f);
-    logRawTx(f, "TX scan");
+    if (sendChecked(f))
+        logRawTx(f, "TX scan");
 
     m_scanElapsed.restart();
     m_scanTimer->start(kScanProbeTimeoutMs);
@@ -965,6 +1001,7 @@ void MainWindow::onNodeScanTick()
 // ============================================================================
 void MainWindow::onMitToggle()
 {
+    if (!m_mitRunning && m_calibration->locked()) { logMessage("Calibration interlock prevents motion."); return; }
     if (m_mitRunning) {
         m_mitTimer->stop();
         m_mitRunning = false;
@@ -1051,8 +1088,8 @@ void MainWindow::onMitTick()
                 static_cast<float>(lineEditValue(m_mitTff[src], 0.0))});
         }
         CanFdFrame f = m_proto.encodeAggMit(recs);
-        m_device->sendFrame(f);
-        logRawTx(f, "TX agg");
+        if (sendChecked(f))
+            logRawTx(f, "TX agg");
     } else {
         const int i = active.first();
         uint8_t mid = nodeIdForIndex(i);
@@ -1062,8 +1099,8 @@ void MainWindow::onMitTick()
             static_cast<float>(lineEditValue(m_mitKp[i], 0.0)),
             static_cast<float>(lineEditValue(m_mitKd[i], 0.0)),
             static_cast<float>(lineEditValue(m_mitTff[i], 0.0)));
-        m_device->sendFrame(f);
-        logRawTx(f, "TX");
+        if (sendChecked(f))
+            logRawTx(f, "TX");
     }
     refreshModeLabels();
 }
@@ -1073,6 +1110,7 @@ void MainWindow::onMitTick()
 // ============================================================================
 void MainWindow::onPvToggle()
 {
+    if (!m_pvRunning && m_calibration->locked()) { logMessage("Calibration interlock prevents motion."); return; }
     if (m_pvRunning) {
         m_pvTimer->stop();
         m_pvRunning = false;
@@ -1158,8 +1196,8 @@ void MainWindow::onPvTick()
                 static_cast<float>(lineEditValue(m_pvDec[src], 0.0))});
         }
         CanFdFrame f = m_proto.encodeAggPosVel(recs);
-        m_device->sendFrame(f);
-        logRawTx(f, "TX agg");
+        if (sendChecked(f))
+            logRawTx(f, "TX agg");
     } else {
         const int i = active.first();
         uint8_t mid = nodeIdForIndex(i);
@@ -1168,8 +1206,8 @@ void MainWindow::onPvTick()
             static_cast<float>(lineEditValue(m_pvVelLim[i], 0.0)),
             static_cast<float>(lineEditValue(m_pvAcc[i], 0.0)),
             static_cast<float>(lineEditValue(m_pvDec[i], 0.0)));
-        m_device->sendFrame(f);
-        logRawTx(f, "TX");
+        if (sendChecked(f))
+            logRawTx(f, "TX");
     }
     refreshModeLabels();
 }
@@ -1179,6 +1217,7 @@ void MainWindow::onPvTick()
 // ============================================================================
 void MainWindow::onCvToggle()
 {
+    if (!m_cvRunning && m_calibration->locked()) { logMessage("Calibration interlock prevents motion."); return; }
     if (m_cvRunning) {
         m_cvTimer->stop();
         m_cvRunning = false;
@@ -1263,8 +1302,8 @@ void MainWindow::onCvTick()
                 static_cast<float>(lineEditValue(m_cvDec[src], 0.0))});
         }
         CanFdFrame f = m_proto.encodeAggConstVel(recs);
-        m_device->sendFrame(f);
-        logRawTx(f, "TX agg");
+        if (sendChecked(f))
+            logRawTx(f, "TX agg");
     } else {
         const int i = active.first();
         uint8_t mid = nodeIdForIndex(i);
@@ -1272,8 +1311,8 @@ void MainWindow::onCvTick()
             static_cast<float>(lineEditValue(m_cvVel[i], 0.0)),
             static_cast<float>(lineEditValue(m_cvAcc[i], 0.0)),
             static_cast<float>(lineEditValue(m_cvDec[i], 0.0)));
-        m_device->sendFrame(f);
-        logRawTx(f, "TX");
+        if (sendChecked(f))
+            logRawTx(f, "TX");
     }
     refreshModeLabels();
 }
@@ -1336,8 +1375,8 @@ void MainWindow::onSendSystemCmd(int cmdCode)
         if (!m_sysEn[i]->isChecked()) continue;
         uint8_t mid = nodeIdForIndex(i);
         CanFdFrame f = m_proto.encodeSystemCmd(mid, cmdCode);
-        m_device->sendFrame(f);
-        logRawTx(f, "TX");
+        if (sendChecked(f))
+            logRawTx(f, "TX");
     }
 }
 
@@ -1350,8 +1389,8 @@ void MainWindow::onRegRead()
     uint8_t  mid  = static_cast<uint8_t>(m_regMotorId->value());
     uint16_t addr = static_cast<uint16_t>(m_spinRegAddr->value());
     CanFdFrame f = m_proto.encodeRegRead(mid, addr);
-    m_device->sendFrame(f);
-    logRawTx(f, "TX");
+    if (sendChecked(f))
+        logRawTx(f, "TX");
 }
 
 void MainWindow::onRegWrite()
@@ -1370,8 +1409,8 @@ void MainWindow::onRegWrite()
     }
 
     CanFdFrame f = m_proto.encodeRegWrite(mid, addr, value);
-    m_device->sendFrame(f);
-    logRawTx(f, "TX");
+    if (sendChecked(f))
+        logRawTx(f, "TX");
 }
 
 // ============================================================================
@@ -1482,8 +1521,8 @@ void MainWindow::sendNextRegBlock()
         rids.push_back(static_cast<uint8_t>(m_allRegs[m_regBatchIdx].addr));
 
     CanFdFrame f = m_proto.encodeRegBlockRead(mid, rids);
-    m_device->sendFrame(f);
-    logRawTx(f, "TX");
+    if (sendChecked(f))
+        logRawTx(f, "TX");
 
     m_batchPendingN = static_cast<int>(rids.size());
     m_batchWaiting  = true;
@@ -1506,8 +1545,8 @@ void MainWindow::resendCurrentBlock()
         rids.push_back(static_cast<uint8_t>(m_allRegs[m_batchBlockStart + i].addr));
 
     CanFdFrame f = m_proto.encodeRegBlockRead(mid, rids);
-    m_device->sendFrame(f);
-    logRawTx(f, "TX (retry)");
+    if (sendChecked(f))
+        logRawTx(f, "TX (retry)");
 
     ++m_batchRetries;
     m_batchElapsed.restart();
@@ -1557,6 +1596,14 @@ void MainWindow::onBatchReadNext()
 // ============================================================================
 void MainWindow::onPollTimer()
 {
+    const bool ready = m_connected && !m_calibration->locked();
+    for (auto *button : {m_btnSysEnable, m_btnSysDisable, m_btnSysSetZero,
+                        m_btnSysClearFault, m_btnSysSave, m_btnSysReset,
+                        m_btnSysLoadDefaults, m_btnRegWrite}) button->setEnabled(ready);
+    m_btnOta->setEnabled(!m_calibration->locked());
+    m_btnMitToggle->setEnabled(ready || m_mitRunning);
+    m_btnPvToggle->setEnabled(ready || m_pvRunning);
+    m_btnCvToggle->setEnabled(ready || m_cvRunning);
     if (++m_pollTicks < 20) return;
 
     double hz = static_cast<double>(m_fbCount - m_lastFbCount)
@@ -1575,15 +1622,21 @@ void MainWindow::onPollTimer()
 void MainWindow::onFrameReceived(const CanFdFrame &frame)
 {
     ++m_rxCount;
+    // Log once at entry, before any consumer can return (OTA, angle telemetry,
+    // feedback, register responses, unknown or rejected frames).
+    logRawTx(frame, "RX");
 
     // OTA uplink (extended 0x08000000|node, §1.2) — forwarded to the OTA window
     // when open, so heartbeats refresh device identity even when idle.
     if (m_otaWindow && m_otaWindow->handleFrame(frame))
         return;
 
+    CalibrationTelemetry calibration;
+    if (YwdProtocol::decodeCalibrationTelemetry(frame, calibration)) {
+        m_calibration->telemetry(calibration);
+        return;
+    }
     YwdProtocol::FrameType ft = YwdProtocol::classifyFrame(frame.id);
-    if (ft != YwdProtocol::FT_FEEDBACK)
-        logRawTx(frame, "RX");
 
     if (ft == YwdProtocol::FT_FEEDBACK) {
         // V0.2 §7.1: every feedback frame uses the same "header + N records"
@@ -1594,6 +1647,7 @@ void MainWindow::onFrameReceived(const CanFdFrame &frame)
         if (m_proto.decodeFeedbackRecords(frame, vec)) {
             uint8_t node = 0, seq = 0;
             for (const auto &fb : vec) {
+                m_calibration->feedback(fb);
                 m_lastFeedback[fb.motor_id] = fb;
                 updateFeedbackTable(fb);
                 m_plotPanel_->pushFeedback(fb);
@@ -1658,7 +1712,7 @@ void MainWindow::onFrameReceived(const CanFdFrame &frame)
 
             // Advance the batch exactly ONCE per response frame (not once per
             // record). Compare against the *mapped* node ID (page → node), not
-            // the page number, since node IDs may differ from 1..4 after the
+            // the page number, since node IDs may differ from 1..3 after the
             // connect-time scan. Doing this inside the record loop caused the
             // batch to jump several blocks ahead per response, so most
             // registers were never requested and the table stayed empty.
@@ -1873,4 +1927,18 @@ void MainWindow::updateRegTableValue(uint8_t motor_id, uint8_t addr, uint8_t rst
             return;
         }
     }
+}
+
+// Central interlock also covers aggregate records and already-open OTA windows.
+bool MainWindow::sendChecked(const CanFdFrame &frame)
+{
+    if (m_calibration && m_calibration->locked()) {
+        const bool registerRead = !frame.is_ext_id &&
+            (frame.id & 0x780) == CMD_REG_OP && frame.len && frame.data[0] == 0x01;
+        if (!registerRead) {
+            logMessage("Transmission blocked by calibration interlock.");
+            return false;
+        }
+    }
+    return m_device->sendFrame(frame);
 }

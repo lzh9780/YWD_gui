@@ -11,6 +11,7 @@
 #include <QDialog>
 #include <QTimer>
 #include <QString>
+#include <functional>
 
 #include "canfd_device.h"
 #include "ota_client.h"
@@ -37,6 +38,8 @@ public:
 
     // Route a received frame: consumed when it is an OTA uplink frame.
     bool handleFrame(const CanFdFrame &frame);
+    bool isRunning() const { return m_ota.isRunning(); }
+    std::function<bool()> canStart;
 
     // Anchor the OTA window next to the main window on first show.
     void setAnchorGeometry(const QRect &anchor);

@@ -33,7 +33,7 @@
 
 // Vendor OTA channels (§12) — not used by this GUI's control path
 #define CMD_VENDOR_OTA          0x500   // H→D  OTA (0x500 | node; 0x500 = broadcast)
-#define FRAME_VENDOR_OTA_RESP   0x780   // D→H  OTA response
+#define FRAME_VENDOR_DEBUG      0x780   // D→H shared vendor responses (B0 subtype)
 
 // ============================================================================
 // System command codes (CMD_SYSTEM frame, data[0])
@@ -45,6 +45,19 @@
 #define SYS_CMD_SAVE            0x05
 #define SYS_CMD_RESET           0x06
 #define SYS_CMD_LOAD_DEFAULTS   0x07
+#define SYS_CMD_ENCODER_CAL     0x23
+#define SYS_CMD_ANGLE_START     0x25
+#define SYS_CMD_ANGLE_STOP      0x26
+
+// Vendor debug channel, shared with other vendor responses; inspect B0.
+struct CalibrationTelemetry {
+    uint8_t node;
+    float focAngle;
+    float encoderAngle;
+    uint8_t state;       // 0 idle, 1/2 zero running/done, 3/4/5 nonlinear
+    uint8_t progress;
+    uint8_t error;       // nonlinear error; unused for zero calibration
+};
 
 // ============================================================================
 // Register bank definitions
@@ -210,6 +223,8 @@ public:
     // (uses stored pmax/vmax/tmax to convert raw→physical units)
 
     bool decodeParamResponse(const CanFdFrame &frame, ParamResponse &resp);
+    static bool decodeCalibrationTelemetry(const CanFdFrame &frame,
+                                           CalibrationTelemetry &out);
 
     // Decode a feedback frame (V0.2 §7.1): every feedback frame — single-node or
     // aggregate — uses the same "3-byte header + N × 13-byte record" layout.
@@ -234,6 +249,7 @@ public:
         FT_FEEDBACK,
         FT_PARAM_RESP,
         FT_VENDOR_OTA,
+        FT_VENDOR_DEBUG,
         FT_AGG_CTRL1,
         FT_AGG_CTRL2,
         FT_AGG_CTRL3,

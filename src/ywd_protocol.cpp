@@ -21,6 +21,27 @@ static uint8_t padToValidLen(uint8_t len)
 
 YwdProtocol::YwdProtocol() {}
 
+bool YwdProtocol::decodeCalibrationTelemetry(const CanFdFrame &f,
+                                             CalibrationTelemetry &out)
+{
+    if (f.is_ext_id || !f.is_fd || f.id > 0x7FF ||
+        (f.id & 0x780) != 0x780 || !(f.id & 0x7F) ||
+        f.len != 12 || f.data[0] != SYS_CMD_ANGLE_START ||
+        f.data[9] > 5 || f.data[10] > 100) return false;
+    auto readFloat = [](const uint8_t *p) {
+        uint32_t bits = uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+                        (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        float value;
+        memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    CalibrationTelemetry value{uint8_t(f.id & 0x7F), readFloat(f.data + 1),
+                               readFloat(f.data + 5), f.data[9], f.data[10], f.data[11]};
+    if (!std::isfinite(value.focAngle) || !std::isfinite(value.encoderAngle)) return false;
+    out = value;
+    return true;
+}
+
 void YwdProtocol::applyRegScaling(uint16_t addr, uint32_t raw)
 {
     float val;
@@ -494,8 +515,8 @@ YwdProtocol::FrameType YwdProtocol::classifyFrame(uint32_t canId)
         return (canId & 0x0080) ? FT_PARAM_RESP : FT_FEEDBACK;
     }
     if (hi == 0x700) {
-        // 0x780|node = Vendor OTA D→H (V0.2 §12); 0x700..0x77F is reserved
-        return (canId & 0x0080) ? FT_VENDOR_OTA : FT_UNKNOWN;
+        // Shared vendor debug/configuration responses, including B0=0x25.
+        return (canId & 0x0080) ? FT_VENDOR_DEBUG : FT_UNKNOWN;
     }
 
     switch (hi) {
