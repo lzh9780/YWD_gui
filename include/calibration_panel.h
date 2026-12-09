@@ -53,7 +53,7 @@ private:
     void start();
     void tick();
     void status(const QString &text);
-    bool stationary(qint64 after = -1) const;
+    bool stationary(qint64 after = -1, bool requireHealthyTarget = true) const;
     bool command(uint8_t cmd, uint8_t node = 0);
     void finish(const QString &text);
     void uncertain(const QString &text);
@@ -80,10 +80,6 @@ private:
     QLabel       *m_values = nullptr;
     QProgressBar *m_progress = nullptr;
     QPushButton  *m_start = nullptr;
-    QPushButton  *m_stop = nullptr;
-    QPushButton  *m_release = nullptr;
-    QPushButton  *m_clearFault = nullptr;
-    QPushButton  *m_save = nullptr;
 
     // --- Charts ---
     QWidget               *m_plotsWidget = nullptr;

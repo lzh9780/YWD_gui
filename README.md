@@ -365,7 +365,9 @@ calibration (`0x23`) applies d-axis current and can move the rotor.
 4. Running → complete (`1→2`) confirms completion. Legacy running → idle
    (`1→0`) is shown as stopped with success unconfirmed. A stale complete state
    before observing this attempt running does not confirm success.
-5. After confirmed completion, **Save Parameters** sends `0x05` if desired.
+5. After confirmed completion, the GUI automatically stops the angle stream
+   (`0x26`), then sends Save (`0x05`) once. Save has no dedicated acknowledgment;
+   failed sends are reported and are not retried automatically.
    Persistence of encoder zero depends on the firmware's `ENCODER_AJUST_MODE`.
    Re-enable and restart motion manually.
 
@@ -374,20 +376,16 @@ session. Register reads remain available. Normal feedback indicating calibration
 started elsewhere also activates the interlock. Calibrate multiple nodes one at
 a time using individual selections; broadcast calibration is not exposed.
 
-**Stop Monitoring** sends `0x26`; it does not abort alignment. Stream loss,
-start uncertainty, post-start faults, or disconnect retain the session interlock.
-If a target fault is detected before `0x23` is sent, calibration is reported as **Not
-started**, with the node, state, fault code and velocity. The session ends so
-normal **System > Clear Fault** recovery remains available; resolve the reported
-fault before retrying. Target faults after the start command retain the interlock.
-Sibling faults remain visible in Feedback and are never cleared automatically.
-After checking the motor, **Release Interlock** requires fresh
-stationary feedback for all discovered nodes and disabled feedback for the target.
-If the target is faulted, **Clear Fault After Check**
-first requires fresh stationary, non-calibrating feedback before sending `0x04`;
-then wait for disabled feedback and release the interlock.
-This releases the host interlock without asserting calibration success. Stop
-monitoring before disconnecting if possible. Preflight waits up to five seconds;
+Stream loss, start uncertainty, post-start faults, or disconnect retain the
+session interlock until fresh feedback received after the uncertainty shows
+all discovered axes stationary and disabled or faulted. The GUI then stops any
+remaining angle stream and releases the interlock automatically, without
+asserting calibration or save success. Faults are never cleared automatically;
+after resolving the cause, use **System > Clear Fault** and retry as needed.
+If a target fault is detected before `0x23` is sent, calibration is reported as
+**Not started** and normal fault recovery remains available. The calibration
+panel provides only the node selector and **Start Encoder Calibration** button.
+Preflight waits up to five seconds;
 baseline/start detection waits three seconds; running telemetry has a one-second
 silence watchdog and a 60-second overall watchdog. These are host watchdogs,
 not firmware duration guarantees.

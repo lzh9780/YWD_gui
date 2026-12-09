@@ -2,8 +2,6 @@
 #include "YwdChartStyle.hpp"
 
 #include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGridLayout>
 #include <QSplitter>
 #include <QtCharts/QChartView>
 #include <cmath>
@@ -26,21 +24,7 @@ CalibrationPanel::CalibrationPanel(QWidget *parent)
     m_node = new QComboBox;
     layout->addWidget(m_node);
     m_start = new QPushButton("Start Encoder Calibration");
-    m_stop = new QPushButton("Stop Monitoring");
-    m_stop->setToolTip("Stops angle telemetry only; does not abort calibration.");
-    m_release = new QPushButton("Release Interlock");
-    m_release->setToolTip("Requires new stationary feedback and a disabled target.");
-    m_clearFault = new QPushButton("Clear Fault After Check");
-    m_clearFault->setToolTip("Requires new stationary, non-calibrating feedback before fault recovery.");
-    m_save = new QPushButton("Save Parameters");
-    m_save->setEnabled(false);
     layout->addWidget(m_start);
-    auto *buttons = new QGridLayout;
-    buttons->addWidget(m_stop, 0, 0);
-    buttons->addWidget(m_save, 0, 1);
-    buttons->addWidget(m_release, 1, 0);
-    buttons->addWidget(m_clearFault, 1, 1);
-    layout->addLayout(buttons);
     m_status = new QLabel("Disconnected");
     m_status->setWordWrap(true);
     m_values = new QLabel("No angle telemetry");
@@ -55,41 +39,6 @@ CalibrationPanel::CalibrationPanel(QWidget *parent)
     layout->addWidget(m_plotsWidget, 1);
 
     connect(m_start, &QPushButton::clicked, this, &CalibrationPanel::start);
-    connect(m_stop, &QPushButton::clicked, this, &CalibrationPanel::stopMonitoring);
-    connect(m_clearFault, &QPushButton::clicked, this, [this] {
-        if (m_phase != Uncertain || !m_connected)
-            return;
-        for (auto node : m_nodes) {
-            auto it = m_feedback.constFind(node);
-            if (it == m_feedback.cend() || m_clock.elapsed() - it->time > 500 ||
-                it->time <= m_phaseTime || it->value.state == 3 ||
-                !std::isfinite(it->value.velocity) || std::abs(it->value.velocity) >= 0.1f) {
-                status("Fault recovery requires fresh stationary, non-calibrating feedback.");
-                return;
-            }
-        }
-        auto it = m_feedback.constFind(m_target);
-        if (m_nodes.isEmpty() || it == m_feedback.cend() || it->value.state != 2)
-            return;
-        if (command(SYS_CMD_CLEAR_FAULT)) {
-            m_phaseTime = m_clock.elapsed();
-            status("Clear Fault sent; wait for disabled feedback, then release the interlock.");
-        }
-    });
-    connect(m_release, &QPushButton::clicked, this, [this] {
-        auto it = m_feedback.constFind(m_target);
-        if (m_phase != Uncertain || it == m_feedback.cend() ||
-            m_clock.elapsed() - it->time > 500 || it->time <= m_phaseTime ||
-            it->value.state != 0 || !stationary()) {
-            status("Cannot release: fresh disabled, stationary target feedback is required.");
-            return;
-        }
-        finish("Interlock released from fresh disabled feedback; calibration success unconfirmed.");
-    });
-    connect(m_save, &QPushButton::clicked, this, [this] {
-        if (!locked() && (!otaBusy || !otaBusy()) && command(SYS_CMD_SAVE))
-            status("Save command sent; no dedicated save acknowledgment is defined.");
-    });
     auto *timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, &CalibrationPanel::tick);
     timer->start(50);
@@ -187,7 +136,6 @@ void CalibrationPanel::setConnected(bool connected)
         m_stream = false;
         m_feedback.clear();
         m_externalBusy.clear();
-        m_save->setEnabled(false);
     }
 }
 
@@ -224,11 +172,11 @@ void CalibrationPanel::feedback(const FeedbackFrame &fb)
                "). Inspect the Feedback fault code, resolve it, then use System > Clear Fault and retry.");
     } else if (fb.motor_id == m_target && active() && m_phase != Uncertain) {
         uncertain("Motor fault after calibration start (" + detail +
-                  "): outcome unknown. Check feedback before releasing interlock.");
+                  "): outcome unknown. Waiting for fresh stationary disabled/faulted feedback.");
     }
 }
 
-bool CalibrationPanel::stationary(qint64 after) const
+bool CalibrationPanel::stationary(qint64 after, bool requireHealthyTarget) const
 {
     for (auto node : m_nodes) {
         auto it = m_feedback.constFind(node);
@@ -237,7 +185,8 @@ bool CalibrationPanel::stationary(qint64 after) const
             (it->value.state != 0 && it->value.state != 2)) return false;
         // A sibling's latched fault does not make the calibration target faulty.
         // Its output must still be off and its measured speed must be stationary.
-        if (node == m_target && (it->value.state != 0 || it->value.fault))
+        if (requireHealthyTarget && node == m_target &&
+            (it->value.state != 0 || it->value.fault))
             return false;
     }
     return !m_nodes.isEmpty();
@@ -268,7 +217,6 @@ void CalibrationPanel::start()
     if (!m_connected || locked() || m_node->currentIndex() < 0 || (otaBusy && otaBusy()))
         return;
     m_target = uint8_t(m_node->currentData().toUInt());
-    m_save->setEnabled(false);
     m_phase = Preparing;
     m_phaseTime = m_clock.elapsed();
     m_progress->setValue(0);
@@ -310,7 +258,7 @@ void CalibrationPanel::stopMonitoring()
         m_stream = false;
     }
     if (active())
-        uncertain("Monitoring stopped; calibration is not aborted. Interlock remains active.");
+        uncertain("Monitoring stopped; calibration is not aborted. Interlock remains until fresh stationary disabled/faulted feedback.");
 }
 
 void CalibrationPanel::telemetry(const CalibrationTelemetry &s)
@@ -353,8 +301,13 @@ void CalibrationPanel::telemetry(const CalibrationTelemetry &s)
                 status("Running d-axis alignment (firmware reports fixed 50%).");
             }
         } else if (m_phase == Running && s.state == 2) {
-            finish("Encoder calibration completed. Motor remains stopped; Save and Enable are manual.");
-            m_save->setEnabled(m_phase == Idle);
+            if (m_stream && !command(SYS_CMD_ANGLE_STOP))
+                return;
+            m_stream = false;
+            if (!command(SYS_CMD_SAVE))
+                return;
+            finish("Encoder calibration completed. Save (0x05) sent automatically; "
+                   "no dedicated save acknowledgment is defined. Enable remains manual.");
         } else if (m_phase == Running && s.state == 0) {
             finish("Calibration stopped (legacy 1-to-0 transition); success unconfirmed.");
         } else if (s.state >= 3) {
@@ -371,10 +324,6 @@ void CalibrationPanel::tick()
     const auto now = m_clock.elapsed();
     m_start->setEnabled(m_connected && !locked() && m_node->count() && (!otaBusy || !otaBusy()));
     m_node->setEnabled(!active());
-    m_stop->setEnabled(m_connected && m_stream);
-    m_release->setEnabled(m_connected && m_phase == Uncertain);
-    m_clearFault->setEnabled(m_connected && m_phase == Uncertain &&
-                            m_feedback.contains(m_target) && m_feedback[m_target].value.state == 2);
     if (m_phase == Preparing) {
         auto it = m_feedback.constFind(m_target);
         if (stationary(m_phaseTime) && it != m_feedback.cend() && it->value.state == 0) {
@@ -398,6 +347,13 @@ void CalibrationPanel::tick()
         uncertain("Start unconfirmed: no current-attempt running state. No automatic retry.");
     } else if (m_phase == Running && (now - m_lastStream > 1000 || now - m_phaseTime > 60000)) {
         uncertain("Calibration telemetry lost or timed out; interlock remains active.");
+    }
+    // With no recovery buttons, release only from new feedback proving that
+    // every discovered output is off and stationary. Never clear faults or
+    // retry calibration/save automatically; normal System recovery is available.
+    if (m_connected && m_phase == Uncertain && stationary(m_phaseTime, false)) {
+        finish("Interlock released from fresh stationary disabled/faulted feedback; "
+               "calibration/save outcome unconfirmed. Check faults in System before retrying.");
     }
     if (m_dirty)
         render();
