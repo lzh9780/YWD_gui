@@ -111,6 +111,10 @@ void OtaWindow::buildUi()
         m_node->setPrefix("0x");
         m_node->setDisplayIntegerBase(16);
         m_node->setValue(0x01);
+        connect(m_node, qOverload<int>(&QSpinBox::valueChanged), this, [this](int node) {
+            m_ota.setTargetNode(static_cast<quint8>(node));
+            refreshUi();
+        });
         m_node->setFixedWidth(80);
         row->addWidget(m_node);
         row->addStretch();
@@ -148,6 +152,8 @@ void OtaWindow::buildUi()
 // ============================================================================
 void OtaWindow::setTargetNode(quint8 node)
 {
+    if (m_ota.isRunning())
+        return;
     m_node->setValue(node);
 }
 
@@ -158,17 +164,42 @@ quint8 OtaWindow::targetNode() const
 
 void OtaWindow::setConnected(bool connected)
 {
+    if (m_connected != connected)
+        m_ota.resetDeviceInfo();
     m_connected = connected;
     refreshUi();
 }
 
 bool OtaWindow::handleFrame(const CanFdFrame &frame)
 {
+    const quint32 expected = m_ota.sendAddress();
     if (!m_ota.handleFrame(frame))
         return false;
-    emit logMessage(QString("[OTA] RX id=0x%1 stas=0x%2")
-                        .arg(frame.id, 8, 16, QChar('0'))
-                        .arg(frame.len >= 2 ? frame.data[1] : 0, 2, 16, QChar('0')));
+    // Idle heartbeat polling refreshes device info without filling the log.
+    // MainWindow still records the original frame when Show Raw Data is on.
+    if (frame.data[0] == OtaClient::CMD_HEARTBEAT && !m_ota.isRunning()) {
+        refreshUi();
+        return true;
+    }
+    if (frame.data[0] == OtaClient::CMD_PROG) {
+        const quint32 offset = quint32(frame.data[2]) | (quint32(frame.data[3]) << 8)
+                             | (quint32(frame.data[4]) << 16) | (quint32(frame.data[5]) << 24);
+        emit logMessage(QString("[OTA] RX id=0x%1 cmd=PROG ack_len=%2 offset=0x%3 expected=0x%4 %5")
+                            .arg(frame.id, 8, 16, QChar('0')).arg(frame.data[1])
+                            .arg(offset, 8, 16, QChar('0')).arg(expected, 8, 16, QChar('0'))
+                            .arg(m_ota.sendAddress() > expected ? "accepted" : "ignored"));
+    } else {
+        const QString field = frame.data[0] == OtaClient::CMD_HEARTBEAT ||
+                              frame.data[0] == OtaClient::CMD_START ? "state" : "result";
+        emit logMessage(QString("[OTA] RX id=0x%1 cmd=0x%2 %3=0x%4")
+                            .arg(frame.id, 8, 16, QChar('0'))
+                            .arg(frame.data[0], 2, 16, QChar('0')).arg(field)
+                            .arg(frame.data[1], 2, 16, QChar('0')));
+        if (frame.data[0] == OtaClient::CMD_START && m_ota.isRunning() &&
+            m_ota.state() == OtaClient::ST_START) {
+            log("[OTA] START reply ignored: waiting for a fresh Boot heartbeat and START handshake.");
+        }
+    }
     refreshUi();
     return true;
 }
@@ -283,8 +314,12 @@ void OtaWindow::onTick()
         return;
     }
 
-    if (m_connected && m_ota.isRunning()) {
-        CanFdFrame f = m_ota.tick();
+    if (m_connected) {
+        CanFdFrame f{};
+        if (m_ota.isRunning())
+            f = m_ota.tick();
+        else if (isVisible() && (!canStart || canStart()))
+            f = m_ota.pollDeviceInfo();
         if (f.len > 0)
             emit sendFrameRequested(f);
 
@@ -300,13 +335,24 @@ void OtaWindow::onTick()
             log("[OTA] Upgrade complete");
         }
     }
+    const QString error = m_ota.takeError();
+    if (!error.isEmpty()) {
+        m_startBtn->setText("Start Upgrade");
+        m_startBtn->setStyleSheet(
+            "QPushButton { background:#1F6FB2; color:white; font-weight:bold; }");
+        m_browseBtn->setEnabled(true);
+        m_node->setEnabled(true);
+        m_msg->setStyleSheet("color:#c62828; font-size:9px;");
+        m_msg->setText(error);
+        log("[OTA] " + error);
+    }
     refreshUi();
 }
 
 void OtaWindow::refreshUi()
 {
-    const bool online = m_ota.deviceOnline();
-    const bool inBoot = m_ota.isRunning() && m_ota.state() > OtaClient::ST_START;
+    const bool online = m_connected && m_ota.deviceOnline();
+    const bool inBoot = m_connected && m_ota.isRunning() && m_ota.state() > OtaClient::ST_START;
 
     if (inBoot) {
         m_devStatus->setText("● Boot Mode");
@@ -315,14 +361,14 @@ void OtaWindow::refreshUi()
         m_devStatus->setText("● Online");
         m_devStatus->setStyleSheet("color:#2e7d32; font-weight:bold;");
     } else if (m_connected) {
-        m_devStatus->setText("● Connected (APP Mode)");
+        m_devStatus->setText("● Connected (waiting for device)");
         m_devStatus->setStyleSheet("color:#1565c0; font-weight:bold;");
     } else {
         m_devStatus->setText("○ Not Connected");
         m_devStatus->setStyleSheet("color:#888; font-weight:bold;");
     }
 
-    if (online) {
+    if (m_connected && m_ota.hasDeviceInfo()) {
         m_boardId->setText(
             QString("0x%1").arg(m_ota.devBoardId(), 2, 16, QChar('0')).toUpper());
         m_hardVer->setText(QString::number(m_ota.devHardVer() / 10.0, 'f', 1));
@@ -336,6 +382,9 @@ void OtaWindow::refreshUi()
                       .arg(m_ota.devCompileMonth(), 2, 10, QChar('0'))
                       .arg(m_ota.devCompileDay(), 2, 10, QChar('0'))
                 : QString("--"));
+    } else {
+        for (auto *label : {m_boardId, m_hardVer, m_softVer, m_bootVer, m_compileDate})
+            label->setText("--");
     }
 
     const quint32 pct = m_ota.progressPercent();

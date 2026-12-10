@@ -10,8 +10,9 @@
 //   Downlink (host → device) : 29-bit extended ID  0x04000000 | devID
 //                              data[0] = (slaveIdx << 3) | cmd   (slaveIdx fixed 0)
 //   Uplink   (device → host) : 29-bit extended ID  0x08000000 | devID, 8 bytes
-//                              [cmd][iapStas][boardID][HARD_VER][SOFT_VER]
+//   Heartbeat/START replies:    [cmd][iapStas][boardID][HARD_VER][SOFT_VER]
 //                              [BOOT_VER][dateLo][dateHi]
+//   PROG replies:              [cmd][ack_len][offset32 LE][reserved x2]
 //   APP → Boot trigger (YWD) : 11-bit standard ID  0x500 | node
 //                              data[0] = START(1), data[1] = board_code low byte
 //
@@ -29,6 +30,7 @@
 
 #include "canfd_device.h"
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QString>
 
 class OtaClient
@@ -68,6 +70,10 @@ public:
     // Reset the state machine and begin a session to the given target node.
     void start(quint8 targetNode);
     void stop();
+    void setTargetNode(quint8 node);
+    void resetDeviceInfo();
+    // Read-only heartbeat probe while no upgrade is active (at most every 500 ms).
+    CanFdFrame pollDeviceInfo();
 
     bool isRunning() const { return m_iapStart; }
     State state() const { return m_state; }
@@ -92,6 +98,7 @@ public:
     quint8  targetNode() const     { return m_targetNode; }
     // Device identity (from the last boot heartbeat / handshake response)
     bool    deviceOnline() const;
+    bool    hasDeviceInfo() const { return m_haveDeviceInfo; }
     quint8  devBoardId() const     { return m_boardId; }
     quint8  devHardVer() const     { return m_hardVer; }
     quint8  devSoftVer() const     { return m_softVer; }
@@ -104,10 +111,12 @@ public:
     // True once when the session aborted due to a board_code mismatch (the UI
     // polls and clears it to show a message).
     bool takeBoardCodeMismatch();
+    QString takeError();
 
     static ushort crc16Modbus(const QByteArray &data, int offset, int len);
 
 private:
+    friend class OtaClientTest;
     CanFdFrame makeFrame(uint32_t id, bool ext, const uint8_t *data, uint8_t len) const;
     void log(const QString &msg);
 
@@ -124,10 +133,20 @@ private:
     quint8  m_targetNode = 1;
     quint32 m_sendAddr = 0;
     int     m_delay = 0;           // tick divider for the current step
+    QElapsedTimer m_clock;
+    qint64  m_nextEraseMs = 0;
+    qint64  m_lastProgSendMs = -1;
+    qint64  m_lastProgProgressMs = 0;
+    quint8  m_progLength = 0;
+    bool    m_progPending = false;
+    QString m_error;
 
     // Device identity / liveness
     qint64  m_lastHeartbeatMs = 0; // monotonic ms of the last uplink frame
+    qint64  m_nextInfoProbeMs = 0;
+    bool    m_haveDeviceInfo = false;
     bool    m_bootHeartbeat = false;  // saw a Boot heartbeat (iapStas 0..5)
+    qint64  m_lastBootHeartbeatMs = -1;
     quint8  m_boardId = 0;
     quint8  m_hardVer = 0;
     quint8  m_softVer = 0;

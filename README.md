@@ -632,11 +632,27 @@ board ID, hardware/software/boot versions, compile date) and firmware info
 (size, `board_code`, CRC16), and drives a
 **HEARTBEAT → START → ERASE → PROG → CHECK → JUMP** state machine:
 
+- While the OTA window is open and connected, read-only heartbeat queries run
+  every 500 ms so device information appears before starting an upgrade. The
+  query follows **Target Node**; changing it clears the previous device's data.
+  Idle queries pause while the window is hidden or calibration is interlocked.
+  Idle heartbeat replies update the display silently; **Show Raw Data** still
+  controls the original TX/RX dumps.
 - **Browse** a `.bin` firmware file. An 8-byte trailer
   (`[length32][CRC16-modbus][reserved×2]`) is appended and the CRC16 computed
   automatically.
 - Choose the **Target Node**, then press **Start Upgrade** (press again to
   **Stop Upgrade**). Progress is shown as a percentage.
+- Download progress advances only when the PROG acknowledgment matches the
+  outstanding packet's offset and byte count. Duplicate or stale replies are
+  ignored. A missing acknowledgment is retried after 1 second; 30 seconds
+  without progress stops the session and reports the stalled offset. Heartbeats
+  do not reset this timeout. Erase requests are retried no sooner than 15 seconds.
+- OTA reply logs distinguish PROG `ack_len` and `offset` from heartbeat `state`;
+  `ack_len=56` (`0x38`) is a byte count, not a device state or error code.
+- An APP START reply received before reboot does not advance to erase. The
+  same attempt waits for a Boot heartbeat received within 1.5 seconds, then
+  a successful Boot START handshake, before requesting erase.
 - Frames use **29-bit extended IDs**: `0x04000000|node` downlink,
   `0x08000000|node` uplink. The APP→Boot trigger uses the YWD standard frame
   `0x500|node`.
